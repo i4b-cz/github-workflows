@@ -53,7 +53,10 @@ on:
         #   To disable a frontend in multi-frontend mode, remove it from the array.
         #
         #   "backup": { "enabled": false, "database": true, "commit-hash": true },
-        #   "health-check": { "enabled": true, "url": "/api/config", "verify-production-mode": false },
+        #   "health-check": { "enabled": true, "url": "/api/config", "verify-production-mode": false, "via": "runner" },
+        #     "via": "runner" (default) = curl from the GitHub runner; "ssh" = curl runs on the
+        #     deploy server over SSH. Use "ssh" when the server's bot protection (e.g. Imunify360
+        #     on Cloudways) answers runner IPs with HTTP 403 although the deploy succeeded.
         #   "post-deploy": { "composer-install": true, "run-migrations": true, "clear-cache": true, "restart-workers": false, "custom-commands": [] }
         # }
         #
@@ -163,6 +166,12 @@ jobs:
           echo "healthcheck-enabled=$(echo "$CONFIG" | jq -r '.["health-check"].enabled != false')" >> $GITHUB_OUTPUT
           echo "healthcheck-url=$(echo "$CONFIG" | jq -r '.["health-check"].url // "/api/config"')" >> $GITHUB_OUTPUT
           echo "healthcheck-verify-production=$(echo "$CONFIG" | jq -r '.["health-check"]["verify-production-mode"] // false')" >> $GITHUB_OUTPUT
+          HEALTHCHECK_VIA=$(echo "$CONFIG" | jq -r '.["health-check"].via // "runner"')
+          if [ "$HEALTHCHECK_VIA" != "runner" ] && [ "$HEALTHCHECK_VIA" != "ssh" ]; then
+            echo "::error::health-check.via must be \"runner\" or \"ssh\", got \"$HEALTHCHECK_VIA\""
+            exit 1
+          fi
+          echo "healthcheck-via=$HEALTHCHECK_VIA" >> $GITHUB_OUTPUT
 
           # Post-deploy config
           echo "postdeploy-composer=$(echo "$CONFIG" | jq -r '.["post-deploy"]["composer-install"] != false')" >> $GITHUB_OUTPUT
@@ -627,17 +636,37 @@ jobs:
           APP_URL: ${{ inputs.app-url || vars.APP_URL }}
           HEALTH_URL: ${{ steps.config.outputs.healthcheck-url }}
           VERIFY_PRODUCTION: ${{ steps.config.outputs.healthcheck-verify-production }}
+          HEALTHCHECK_VIA: ${{ steps.config.outputs.healthcheck-via }}
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_USER: ${{ inputs.ssh-user || vars.SSH_USER }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
         run: |
+          # probe <url> <body-file> [extra curl args...] → prints the HTTP status code.
+          # With via=ssh the request is made by the deploy server itself, so runner IPs
+          # never hit the server's bot protection.
+          probe() {
+            local url="$1" out="$2"; shift 2
+            if [ "$HEALTHCHECK_VIA" = "ssh" ]; then
+              local raw
+              raw=$(ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
+                "curl -s -w '\n%{http_code}' $(printf '%q ' "$@") $(printf '%q' "$url")" 2>/dev/null) || true
+              printf '%s' "${raw%$'\n'*}" > "$out"
+              local code="${raw##*$'\n'}"
+              [[ "$code" =~ ^[0-9]{3}$ ]] && echo "$code" || echo "000"
+            else
+              curl -s -o "$out" -w "%{http_code}" "$@" "$url"
+            fi
+          }
+
           FULL_URL="${APP_URL}${HEALTH_URL}"
-          echo "→ Checking $FULL_URL..."
+          echo "→ Checking $FULL_URL (via $HEALTHCHECK_VIA)..."
 
           MAX_RETRIES=5
           RETRY_DELAY=5
           SUCCESS=false
 
           for i in $(seq 1 $MAX_RETRIES); do
-            HTTP_CODE=$(curl -s -o /tmp/health_response.txt -w "%{http_code}" \
-              -H "Accept: application/json" "$FULL_URL")
+            HTTP_CODE=$(probe "$FULL_URL" /tmp/health_response.txt -H "Accept: application/json")
 
             if [ "$HTTP_CODE" = "200" ]; then
               echo "✓ API is healthy (HTTP $HTTP_CODE)"
@@ -673,7 +702,7 @@ jobs:
 
           # Check frontend
           echo "→ Checking frontend at $APP_URL/..."
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/")
+          HTTP_CODE=$(probe "$APP_URL/" /dev/null)
 
           if [ "$HTTP_CODE" = "200" ]; then
             echo "✓ Frontend is accessible (HTTP $HTTP_CODE)"

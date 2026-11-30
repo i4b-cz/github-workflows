@@ -290,6 +290,7 @@ aplikací na stejném serveru (např. monorepo statických webů): sdílené `SS
 | `health-check` | `enabled` | `true` | Povolit health check po deploy |
 | `health-check` | `url` | `"/api/config"` | URL pro health check |
 | `health-check` | `verify-production-mode` | `false` | Ověřit testing_mode: false |
+| `health-check` | `via` | `"runner"` | Odkud se volá: `"runner"` = z GitHub runneru, `"ssh"` = curl na deploy serveru přes SSH. `"ssh"` použij, když bot-protection serveru (Imunify360 na Cloudways) vrací runnerům HTTP 403, přestože deploy proběhl — IP runnerů (tisíce rozsahů Azure) whitelistovat nejde |
 | `post-deploy` | `composer-install` | `true` | Spustit composer install |
 | `post-deploy` | `run-migrations` | `true` | Spustit migrace |
 | `post-deploy` | `clear-cache` | `true` | Vyčistit cache |
